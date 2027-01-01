@@ -3,6 +3,8 @@ name: Update energy data
 # Every 30 minutes, downloads today's Italian power generation by source
 # from Energy-Charts (Fraunhofer ISE, CC BY 4.0) and saves it to data/energy.json,
 # so the site can read it without browser restrictions (CORS) or rate limits.
+# Also saves the current weather in Rome (Open-Meteo, CC BY 4.0) to data/meteo.json
+# and, only if missing, three.js to lib/: visitors' browsers contact GitHub only.
 on:
   schedule:
     - cron: "7,37 * * * *"
@@ -22,6 +24,8 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download Italian generation data
+        id: energy
+        continue-on-error: true
         run: |
           mkdir -p data
           python3 - <<'PY'
@@ -54,14 +58,66 @@ jobs:
           print("saved", len(out["unix_seconds"]), "timestamps,", len(out["production_types"]), "series")
           PY
 
+      - name: Download Rome weather
+        id: meteo
+        continue-on-error: true
+        run: |
+          mkdir -p data
+          python3 - <<'PY'
+          import json, time, urllib.request
+          url = ("https://api.open-meteo.com/v1/forecast?latitude=41.89&longitude=12.49"
+                 "&current=temperature_2m,wind_speed_10m,shortwave_radiation"
+                 "&wind_speed_unit=ms&timezone=Europe%2FRome")
+          req = urllib.request.Request(url, headers={"User-Agent": "sonostatoio-site/1.0 (+https://sonostatoio.github.io/site/)"})
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      d = json.load(r)
+                  break
+              except Exception as e:
+                  print("attempt", attempt + 1, "failed:", e)
+                  time.sleep(20)
+          else:
+              raise SystemExit("Open-Meteo not reachable, keeping previous data")
+          cur = d.get("current") or {}
+          if cur.get("temperature_2m") is None:
+              raise SystemExit("Empty response, keeping previous data")
+          out = {"source": "Open-Meteo.com - CC BY 4.0", "fetched_at": int(time.time()), "current": cur}
+          with open("data/meteo.json", "w") as f:
+              json.dump(out, f, separators=(",", ":"))
+          print("saved", cur)
+          PY
+
+      - name: Download three.js (only if missing)
+        id: three
+        continue-on-error: true
+        run: |
+          mkdir -p lib
+          base="https://cdn.jsdelivr.net/npm/three@0.160.0"
+          get() {
+            [ -s "lib/$1" ] && return 0
+            curl -fsSL --retry 3 --max-time 60 "$2" -o "$RUNNER_TEMP/$1"
+            mv "$RUNNER_TEMP/$1" "lib/$1"
+          }
+          get three.module.min.js "$base/build/three.module.min.js"
+          get OrbitControls.js "$base/examples/jsm/controls/OrbitControls.js"
+          get three-LICENSE.txt "$base/LICENSE"
+
       - name: Commit if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/energy.json
+          git add data lib
           if git diff --cached --quiet; then
             echo "No changes"
           else
-            git commit -m "Update energy data [skip ci]"
+            git commit -m "Update live data [skip ci]"
+            git pull --rebase
             git push
           fi
+
+      - name: Report failed downloads
+        if: steps.energy.outcome == 'failure' || steps.meteo.outcome == 'failure' || steps.three.outcome == 'failure'
+        run: |
+          echo "energy: ${{ steps.energy.outcome }} | meteo: ${{ steps.meteo.outcome }} | three: ${{ steps.three.outcome }}"
+          exit 1
